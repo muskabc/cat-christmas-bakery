@@ -11,6 +11,7 @@ Only the Python standard library is used and no network access happens.
 
 from __future__ import annotations
 
+import binascii
 import os
 import struct
 import sys
@@ -36,11 +37,45 @@ def load_and_validate(source: Path) -> bytes:
         raise SystemExit(
             f"error: bundled image is {len(data)} bytes, must be under {MAX_BYTES}"
         )
-    # The first chunk after the signature must be IHDR: 4-byte length,
-    # 4-byte type, then width and height as big-endian uint32 values.
-    if len(data) < 24 or data[12:16] != b"IHDR":
-        raise SystemExit("error: bundled PNG has no IHDR chunk")
-    width, height = struct.unpack(">II", data[16:24])
+    # Walk every chunk instead of trusting the header alone: a truncated
+    # or corrupted file can carry a perfectly good IHDR while its image
+    # data is missing, so each chunk's bounds and CRC get checked, the
+    # image must contain pixel data, and IEND must end exactly at EOF.
+    offset = len(PNG_SIGNATURE)
+    seen: list[bytes] = []
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise SystemExit("error: bundled PNG ends inside a chunk header")
+        (payload_len,) = struct.unpack_from(">I", data, offset)
+        kind = data[offset + 4 : offset + 8]
+        if not kind.isalpha():
+            raise SystemExit(f"error: bundled PNG has a non-letter chunk type {kind!r}")
+        end = offset + 8 + payload_len
+        if end + 4 > len(data):
+            raise SystemExit(
+                f"error: bundled PNG chunk {kind.decode('ascii')} overruns the file"
+            )
+        payload = data[offset + 8 : end]
+        (stored_crc,) = struct.unpack_from(">I", data, end)
+        if binascii.crc32(kind + payload) & 0xFFFFFFFF != stored_crc:
+            raise SystemExit(
+                f"error: bundled PNG chunk {kind.decode('ascii')} fails its CRC check"
+            )
+        if not seen and (kind != b"IHDR" or payload_len != 13):
+            raise SystemExit("error: bundled PNG does not start with a 13-byte IHDR")
+        seen.append(kind)
+        offset = end + 4
+        if kind == b"IEND":
+            break
+    if not seen or seen[-1] != b"IEND":
+        raise SystemExit("error: bundled PNG has no terminating IEND chunk")
+    if offset != len(data):
+        raise SystemExit("error: bundled PNG has trailing bytes after IEND")
+    if b"IDAT" not in seen:
+        raise SystemExit("error: bundled PNG contains no IDAT image data")
+    if seen.count(b"IHDR") != 1:
+        raise SystemExit("error: bundled PNG must contain exactly one IHDR")
+    width, height = struct.unpack_from(">II", data, len(PNG_SIGNATURE) + 8)
     if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
         raise SystemExit(
             f"error: bundled PNG is {width}x{height}, "
@@ -92,6 +127,30 @@ def write_output(data: bytes, destination: Path) -> None:
         os.chmod(destination, 0o644)
     except OSError:
         pass
+
+    # Read the result back so a short or torn write is reported here
+    # rather than silently handing the sandbox a damaged picture, then
+    # flush the directory entry on filesystems that support it.
+    try:
+        written = destination.read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"error: cannot re-read {destination}: {exc}") from exc
+    if written != data:
+        raise SystemExit(
+            f"error: {destination} holds {len(written)} bytes after writing, "
+            f"expected {len(data)} identical bytes"
+        )
+    try:
+        dir_fd = os.open(out_dir, os.O_RDONLY)
+    except OSError:
+        dir_fd = None
+    if dir_fd is not None:
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
 
 
 def main() -> int:
